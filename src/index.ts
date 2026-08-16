@@ -21,7 +21,7 @@ const DEFAULT_MAX_RETRIES = 3;
 const MAX_RETRY_WAIT_MS = 30_000;
 
 /** Scope of a session token. */
-export type TokenScope = "view" | "control" | "cdp";
+export type TokenScope = "view" | "control" | "cdp" | "agent";
 
 /**
  * A browser session.
@@ -254,8 +254,27 @@ export interface CreateSessionOptions {
    * separately gated on a server-configured provider).
    */
   solveCaptchas?: boolean;
+  /**
+   * Enable the hosted AI agent for this session (required for
+   * `sessions.agent(id)`; agent-enabled sessions get a bigger in-pod
+   * sidecar and platform LLM keys, billed as agent credits). Pass `true`
+   * for the account defaults, or an object to pin the model/effort/limits.
+   */
+  agent?: boolean | AgentSessionOptions;
   /** `{key: value}` string labels, searchable via `sessions.list({ metadata })`. */
   metadata?: Record<string, string>;
+}
+
+/** Per-session agent defaults for `sessions.create({ agent: {...} })`. */
+export interface AgentSessionOptions {
+  /** Model id from `client.agentModels()`, e.g. `"claude-sonnet-5"`. */
+  model?: string;
+  /** Reasoning effort. */
+  effort?: AgentEffort;
+  /** Default step cap per turn. */
+  maxSteps?: number;
+  /** Pin agent navigation to these domains (and their subdomains). */
+  allowedDomains?: string[];
 }
 
 /** Options for `sessions.list()`. */
@@ -288,6 +307,218 @@ export interface MintTokenOptions {
   scope: TokenScope;
   /** Token lifetime in seconds (1..604800). Default 3600. */
   ttlSeconds?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Hosted agent (Pilot) — drive a session with natural language
+// ---------------------------------------------------------------------------
+
+/** Reasoning effort for an agent turn. */
+export type AgentEffort = "low" | "medium" | "high";
+
+/** Why an agent turn stopped. */
+export type AgentStopReason =
+  | "end_turn"
+  | "max_steps"
+  | "budget_exceeded"
+  | "interrupted"
+  | "needs_input"
+  | "error";
+
+/** Conversation state of a session's agent. */
+export type AgentState = "disabled" | "idle" | "running" | "needs_input";
+
+/** Token usage of one LLM call or a total. */
+export interface AgentUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+/** Fields shared by every agent event. */
+export interface AgentEventBase {
+  /** Monotonic sequence number within the session's conversation. */
+  seq: number;
+  /** Event time, epoch milliseconds. */
+  ts: number;
+  /** The turn this event belongs to (absent on `status`). */
+  turn_id?: string | null;
+}
+
+/**
+ * One event on an agent conversation stream. Discriminate on `type`.
+ * Unknown future event types are passed through as-is (cast to this union),
+ * so always keep a default branch when switching.
+ */
+export type AgentEvent =
+  | (AgentEventBase & { type: "status"; state: AgentState; reset?: boolean })
+  | (AgentEventBase & {
+      type: "turn.start";
+      turn_id: string;
+      message_id: string;
+      model: string;
+      provider?: string;
+      effort: AgentEffort | string;
+      max_steps?: number;
+      budget_usd?: number | null;
+    })
+  | (AgentEventBase & {
+      type: "message.user";
+      message_id: string;
+      content: string;
+      steering: boolean;
+    })
+  | (AgentEventBase & { type: "reasoning.delta"; text: string })
+  | (AgentEventBase & { type: "reasoning.end" })
+  | (AgentEventBase & { type: "text.delta"; text: string })
+  | (AgentEventBase & {
+      type: "step.start";
+      step_id: string;
+      index: number;
+      action: { kind: string; [key: string]: unknown };
+      description: string;
+      reason?: string | null;
+    })
+  | (AgentEventBase & {
+      type: "step.end";
+      step_id: string;
+      ok: boolean;
+      error?: string | null;
+      duration_ms: number;
+      url?: string | null;
+      title?: string | null;
+      screenshot?: { id: string; w: number; h: number } | null;
+    })
+  | (AgentEventBase & { type: "ask_user"; question: string; options?: string[] | null })
+  | (AgentEventBase &
+      AgentUsage & {
+        type: "usage";
+        model: string;
+        provider: string;
+        cost_usd: number;
+        turn_cost_usd: number;
+        conversation_cost_usd: number;
+      })
+  | (AgentEventBase & {
+      type: "turn.end";
+      turn_id: string;
+      stop_reason: AgentStopReason;
+      success?: boolean | null;
+      answer?: string | null;
+      steps: number;
+      cost_usd: number;
+      duration_ms: number;
+      usage: AgentUsage;
+      llm_calls: number;
+      model: string;
+      provider: string;
+      started_at_ms: number;
+      ended_at_ms: number;
+      error?: string | null;
+    })
+  | (AgentEventBase & { type: "error"; code: string; message: string; retryable: boolean });
+
+/** Narrowed event types, for convenience. */
+export type AgentTurnEndEvent = Extract<AgentEvent, { type: "turn.end" }>;
+export type AgentAskUserEvent = Extract<AgentEvent, { type: "ask_user" }>;
+
+/** Result of `agent.status()` (`GET /sessions/{id}/agent`). */
+export interface AgentStatus {
+  /** `"disabled"` when the session was created without `agent`. */
+  status: AgentState;
+  model?: string;
+  turn_count?: number;
+  usage_totals?: AgentUsage & { cost_usd?: number };
+  /** The last `turn.end` event, or null. */
+  last_turn?: AgentTurnEndEvent | null;
+  /** The open `ask_user` question while `status` is `"needs_input"`. */
+  pending_question?: { question: string; options?: string[] | null } | null;
+  current_turn_id?: string | null;
+  /** `seq` of the running turn's `turn.start` (for resuming a tail). */
+  turn_start_seq?: number | null;
+  last_seq?: number;
+}
+
+/** One model in the hosted agent catalog (`client.agentModels()`). */
+export interface AgentModel {
+  id: string;
+  provider: string;
+  display: string;
+  /** Provider list prices in USD per 1M tokens. */
+  pricing: { input: number; output: number; cache_read: number; cache_write: number };
+  capabilities: {
+    vision?: boolean;
+    reasoning?: boolean;
+    effort_levels?: string[];
+    context_tokens?: number;
+    [key: string]: unknown;
+  };
+  /** False when the host has no key configured for the model's provider. */
+  available: boolean;
+  tier?: number;
+}
+
+/** Response of `client.agentModels()`. */
+export interface AgentModelsResponse {
+  /** Id of the model used when a request sets none. */
+  default: string;
+  models: AgentModel[];
+}
+
+/** Options for `agent.send()` / `agent.run()`. */
+export interface AgentSendOptions {
+  /** Model id from `client.agentModels()`; default = the session's model. */
+  model?: string;
+  /** Reasoning effort; default `"medium"`. */
+  effort?: AgentEffort;
+  /** Max actions for this turn (server default 30, cap 50). */
+  maxSteps?: number;
+  /** Spend cap for this turn, in agent credits (1 credit = $0.01 of billed value). */
+  budgetCredits?: number;
+  /** Pin agent navigation to these domains (and their subdomains) for this turn. */
+  allowedDomains?: string[];
+  /** Abort the stream (does not interrupt the server-side turn — call `interrupt()`). */
+  signal?: AbortSignal;
+}
+
+/** Options for `agent.reply()`. */
+export interface AgentReplyOptions {
+  signal?: AbortSignal;
+}
+
+/** Options for `agent.events()` / `agent.stream()`. */
+export interface AgentEventsOptions {
+  /** Return only events with `seq` greater than this. Default 0 (everything). */
+  after?: number;
+  /** Only this turn's events; a live stream ends after that turn's `turn.end`. */
+  turn?: string;
+  /** Abort a live stream. */
+  signal?: AbortSignal;
+}
+
+/**
+ * Result of `agent.run()`: the turn's `turn.end` fields plus the streamed
+ * assistant text, the pending question (when `stop_reason` is
+ * `"needs_input"`) and every event that was received.
+ */
+export interface AgentTurnResult {
+  turn_id: string;
+  stop_reason: AgentStopReason;
+  success: boolean | null;
+  /** The final answer (from `done`, or the streamed assistant text). */
+  answer: string | null;
+  /** The `ask_user` question when the turn paused for input. */
+  question?: { question: string; options?: string[] | null };
+  steps: number;
+  cost_usd: number;
+  duration_ms: number;
+  usage: AgentUsage;
+  model: string;
+  provider: string;
+  /** Concatenated summarized reasoning, when the model streamed any. */
+  reasoning: string;
+  events: AgentEvent[];
 }
 
 /** Options for the `BrowserView` client. */
@@ -332,6 +563,31 @@ export class BrowserViewError extends Error {
     this.name = "BrowserViewError";
     this.status = status;
     this.retryAfter = retryAfter;
+  }
+}
+
+/**
+ * @internal A malformed event stream: the server sent bytes we cannot parse
+ * as an agent event. Carries `status: 0` like a transport failure, but is
+ * deliberately a distinct type — reconnecting replays the same bytes and
+ * fails identically, so the retry paths rethrow it instead of looping.
+ */
+class AgentProtocolError extends BrowserViewError {
+  constructor(message: string) {
+    super(message, 0);
+    this.name = "AgentProtocolError";
+  }
+}
+
+/** @internal Raised by `_stream` when a message was accepted (202) but not streamed. */
+class AgentAcceptedError extends BrowserViewError {
+  readonly turnId: string;
+  readonly seq: number;
+  constructor(turnId: string, seq: number) {
+    super("browserview: agent message accepted without a stream", 202);
+    this.name = "AgentAcceptedError";
+    this.turnId = turnId;
+    this.seq = seq;
   }
 }
 
@@ -515,6 +771,171 @@ export class BrowserView {
   _resolveUrl(pathOrUrl: string): string {
     return new URL(pathOrUrl, this.#baseUrl + "/").toString();
   }
+
+  /**
+   * The hosted agent's model catalog: ids, providers, list prices and
+   * capabilities, plus which one is the default. `available: false` marks
+   * models the host has no provider key for.
+   */
+  async agentModels(): Promise<AgentModelsResponse> {
+    return this._request<AgentModelsResponse>("GET", "/agent/models");
+  }
+
+  /**
+   * @internal Open a server-sent-events stream and yield its `data:` JSON
+   * payloads. Unlike `_request`, only the header phase is bounded by
+   * `timeoutMs`; the body may stay open for minutes (agent turns). Never
+   * retries: a retried POST would double-send the message.
+   */
+  async *_stream(
+    method: string,
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+  ): AsyncGenerator<AgentEvent, void, undefined> {
+    const response = await this.#fetchStream(method, path, body, signal);
+    if (!response.ok) throw await this.#toError(response, method, path);
+    const contentType = response.headers.get("content-type") ?? "";
+    if (response.status === 202 && !contentType.includes("text/event-stream")) {
+      // The server accepted the message without streaming (stream=false
+      // semantics); hand the caller what it needs to tail the turn.
+      let accepted: { turn_id?: string; seq?: number } = {};
+      try {
+        accepted = (await response.json()) as { turn_id?: string; seq?: number };
+      } catch {
+        // fall through to the generic error below
+      }
+      if (typeof accepted.turn_id === "string") {
+        throw new AgentAcceptedError(accepted.turn_id, accepted.seq ?? 0);
+      }
+    }
+    if (!contentType.includes("text/event-stream")) {
+      throw new BrowserViewError(
+        `browserview: expected a text/event-stream response but got ` +
+          `${contentType || "no content-type"} (HTTP ${response.status} ${method} ${path})`,
+        response.status,
+      );
+    }
+    if (!response.body) return;
+    yield* parseSse(response.body, signal);
+  }
+
+  /**
+   * @internal Like `#fetchOnce`, but the abort timer covers only the time
+   * until response headers arrive; the caller's `signal` (if any) governs
+   * the body. Non-2xx responses are returned, not thrown, so the caller can
+   * decode the error body.
+   */
+  async #fetchStream(
+    method: string,
+    path: string,
+    body?: unknown,
+    signal?: AbortSignal,
+  ): Promise<Response> {
+    const headers: Record<string, string> = {
+      Authorization: `Bearer ${this.#apiKey}`,
+      Accept: "text/event-stream",
+    };
+    if (body !== undefined) headers["Content-Type"] = "application/json";
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer =
+      this.#timeoutMs > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, this.#timeoutMs)
+        : undefined;
+    const onAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) controller.abort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+    }
+    try {
+      return await fetch(this.#baseUrl + path, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } catch (err) {
+      if (timedOut) {
+        throw new BrowserViewError(
+          `browserview: request timed out after ${this.#timeoutMs}ms (${method} ${path})`,
+          0,
+        );
+      }
+      throw err;
+    } finally {
+      // The header phase is over: stop the timer. The caller's abort stays
+      // wired to the controller, so aborting later cancels the body read.
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+}
+
+/**
+ * Parse a server-sent-events byte stream into agent events. Handles `data:`
+ * lines split across chunks, multi-line `data:` payloads, CRLF, and `:`
+ * comment/heartbeat lines. `event:`/`id:` lines are informational (the JSON
+ * payload carries `type` and `seq`).
+ */
+async function* parseSse(
+  body: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
+): AsyncGenerator<AgentEvent, void, undefined> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const flush = (block: string): AgentEvent | undefined => {
+    const dataLines: string[] = [];
+    for (const rawLine of block.split("\n")) {
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      if (line === "" || line.startsWith(":")) continue;
+      const colon = line.indexOf(":");
+      const field = colon === -1 ? line : line.slice(0, colon);
+      let value = colon === -1 ? "" : line.slice(colon + 1);
+      if (value.startsWith(" ")) value = value.slice(1);
+      if (field === "data") dataLines.push(value);
+    }
+    if (dataLines.length === 0) return undefined;
+    const data = dataLines.join("\n");
+    try {
+      return JSON.parse(data) as AgentEvent;
+    } catch {
+      throw new AgentProtocolError(
+        `browserview: malformed event stream payload: ${data.slice(0, 200)}`,
+      );
+    }
+  };
+  try {
+    for (;;) {
+      if (signal?.aborted) return;
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      // Normalize CRLF blank-line separators, then split on blank lines.
+      let index: number;
+      while ((index = buffer.search(/\r?\n\r?\n/)) !== -1) {
+        const match = /\r?\n\r?\n/.exec(buffer.slice(index));
+        const block = buffer.slice(0, index);
+        buffer = buffer.slice(index + (match ? match[0].length : 2));
+        const event = flush(block);
+        if (event) yield event;
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) {
+      const event = flush(buffer);
+      if (event) yield event;
+    }
+  } finally {
+    try {
+      await reader.cancel();
+    } catch {
+      // The stream is already closed or errored; nothing to release.
+    }
+  }
 }
 
 /** Session lifecycle operations, exposed as `client.sessions`. */
@@ -549,6 +970,18 @@ export class Sessions {
     if (options.downloads !== undefined) body.downloads = options.downloads;
     if (options.contextId !== undefined) body.context_id = options.contextId;
     if (options.solveCaptchas !== undefined) body.solve_captchas = options.solveCaptchas;
+    if (options.agent !== undefined) {
+      if (typeof options.agent === "boolean") body.agent = options.agent;
+      else {
+        const agent: Record<string, unknown> = {};
+        if (options.agent.model !== undefined) agent.model = options.agent.model;
+        if (options.agent.effort !== undefined) agent.effort = options.agent.effort;
+        if (options.agent.maxSteps !== undefined) agent.max_steps = options.agent.maxSteps;
+        if (options.agent.allowedDomains !== undefined)
+          agent.allowed_domains = options.agent.allowedDomains;
+        body.agent = agent;
+      }
+    }
     if (options.metadata !== undefined) body.metadata = options.metadata;
     const session = await this.#client._request<Session>("POST", "/sessions", body);
     return this.#withAbsoluteUrls(session);
@@ -737,6 +1170,21 @@ export class Sessions {
     }
   }
 
+  /**
+   * The hosted agent of a session created with `agent: true`: send natural
+   * language instructions and stream what the agent thinks and does.
+   *
+   * ```ts
+   * const agent = bv.sessions.agent(session.id);
+   * for await (const event of agent.send("Find the cheapest flight to Lisbon")) {
+   *   if (event.type === "text.delta") process.stdout.write(event.text);
+   * }
+   * ```
+   */
+  agent(id: string): AgentClient {
+    return new AgentClient(this.#client, id);
+  }
+
   #withAbsoluteUrls(session: Session): Session {
     for (const key of ["viewer_url", "watch_url", "cdp_url"] as const) {
       const value = session[key];
@@ -744,4 +1192,245 @@ export class Sessions {
     }
     return session;
   }
+}
+
+
+/**
+ * The hosted agent of one session (`bv.sessions.agent(id)`).
+ *
+ * The session must have been created with `agent: true`. One conversation
+ * per session, one running turn at a time: a `send()` while a turn runs is
+ * queued as a steering message. Every method streams or returns the events
+ * described by `AgentEvent`; `run()` is the blocking convenience.
+ */
+export class AgentClient {
+  readonly #client: BrowserView;
+  readonly #base: string;
+
+  /** @internal Use `bv.sessions.agent(id)`. */
+  constructor(client: BrowserView, sessionId: string) {
+    this.#client = client;
+    this.#base = `/sessions/${encodeURIComponent(sessionId)}/agent`;
+  }
+
+  /**
+   * Send an instruction and stream the turn's events until `turn.end`.
+   *
+   * If the connection drops mid-turn the stream resumes from the last seen
+   * event via `stream({ after, turn })` — the message is never re-POSTed.
+   * If the turn pauses with `ask_user`, answer with `reply()`.
+   */
+  send(content: string, options: AgentSendOptions = {}): AsyncIterable<AgentEvent> {
+    const body: Record<string, unknown> = { content };
+    if (options.model !== undefined) body.model = options.model;
+    if (options.effort !== undefined) body.effort = options.effort;
+    if (options.maxSteps !== undefined) body.max_steps = options.maxSteps;
+    if (options.budgetCredits !== undefined) body.budget_credits = options.budgetCredits;
+    if (options.allowedDomains !== undefined) body.allowed_domains = options.allowedDomains;
+    return this.#turnStream("POST", `${this.#base}/messages`, body, options.signal);
+  }
+
+  /** Answer the agent's pending `ask_user` question; streams the next turn. */
+  reply(content: string, options: AgentReplyOptions = {}): AsyncIterable<AgentEvent> {
+    return this.#turnStream("POST", `${this.#base}/reply`, { content }, options.signal);
+  }
+
+  /**
+   * Send an instruction and wait for the turn to finish. Resolves with the
+   * `turn.end` fields plus the streamed answer/reasoning and all events;
+   * throws `BrowserViewError` when the turn ends with `stop_reason: "error"`
+   * or the stream ends with an `error` event and no `turn.end`.
+   */
+  async run(task: string, options: AgentSendOptions = {}): Promise<AgentTurnResult> {
+    return collectTurn(this.send(task, options));
+  }
+
+  /** Like `run()`, for a `reply()` to a pending question. */
+  async replyAndWait(content: string, options: AgentReplyOptions = {}): Promise<AgentTurnResult> {
+    return collectTurn(this.reply(content, options));
+  }
+
+  /** Stop the running turn (it ends with `stop_reason: "interrupted"`). */
+  async interrupt(): Promise<{ ok: boolean; state: AgentState }> {
+    return this.#client._request<{ ok: boolean; state: AgentState }>(
+      "POST",
+      `${this.#base}/interrupt`,
+    );
+  }
+
+  /** Conversation status, usage totals and the pending question, if any. */
+  async status(): Promise<AgentStatus> {
+    return this.#client._request<AgentStatus>("GET", this.#base);
+  }
+
+  /** Past events (`seq > after`), as a list. */
+  async events(options: AgentEventsOptions = {}): Promise<AgentEvent[]> {
+    const data = await this.#client._request<{ events?: AgentEvent[] }>(
+      "GET",
+      this.#base + eventsQuery(options, false),
+    );
+    return data.events ?? [];
+  }
+
+  /**
+   * Live tail: replays events with `seq > after`, then follows. Ends after
+   * `turn.end` when `turn` is set; otherwise stays open until aborted.
+   * Reconnects from the last seen `seq` on network errors.
+   */
+  async *stream(options: AgentEventsOptions = {}): AsyncIterable<AgentEvent> {
+    let after = options.after ?? 0;
+    for (let attempt = 0; ; attempt++) {
+      // Where this attempt starts reading. The retry budget only resets if
+      // the attempt gets *past* this point: a stream that dies at the same
+      // seq every time (a poison event, a proxy cutting at a fixed offset)
+      // makes no progress, so its attempts accumulate and the budget runs
+      // out. Resetting on every event instead would make the budget
+      // unreachable and reconnect forever.
+      const startedAfter = after;
+      try {
+        for await (const event of this.#client._stream(
+          "GET",
+          this.#base + eventsQuery({ ...options, after }, true),
+          undefined,
+          options.signal,
+        )) {
+          if (typeof event.seq === "number") after = event.seq;
+          yield event;
+          if (options.turn && event.type === "turn.end") return;
+        }
+        return;
+      } catch (err) {
+        if (options.signal?.aborted) return;
+        // Network drop mid-tail: pick up where we left off. HTTP errors
+        // (auth, 404, ...) and unparseable payloads surface immediately.
+        if (err instanceof AgentProtocolError) throw err;
+        const network = !(err instanceof BrowserViewError) || err.status === 0;
+        if (!network) throw err;
+        if (after > startedAfter) attempt = 0; // real progress: full budget again
+        else if (attempt >= this.#client._maxRetries) throw err;
+        await sleep(Math.min(1000 * 2 ** attempt, MAX_RETRY_WAIT_MS));
+      }
+    }
+  }
+
+  /** Clear the conversation (history, usage); the browser is untouched. */
+  async reset(): Promise<void> {
+    await this.#client._request<void>("DELETE", this.#base);
+  }
+
+  /**
+   * POST a message/reply and yield the resulting turn stream. On a mid-turn
+   * network drop the turn is resumed from the last `seq` via the events
+   * tail (never a second POST). A `202` (server chose not to stream) is
+   * followed the same way.
+   */
+  async *#turnStream(
+    method: string,
+    path: string,
+    body: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): AsyncGenerator<AgentEvent, void, undefined> {
+    let turnId: string | undefined;
+    let lastSeq = 0;
+    let started = false;
+    const track = (event: AgentEvent) => {
+      if (typeof event.seq === "number") lastSeq = event.seq;
+      if (event.type === "turn.start") turnId = event.turn_id;
+    };
+    try {
+      for await (const event of this.#client._stream(method, path, body, signal)) {
+        started = true;
+        track(event);
+        yield event;
+        if (event.type === "turn.end") return;
+      }
+      if (!turnId) return; // stream closed before a turn began (nothing to resume)
+    } catch (err) {
+      if (signal?.aborted) return;
+      if (err instanceof AgentAcceptedError && !started) {
+        // 202: the server queued the turn without streaming; tail it from
+        // just before its first event.
+        turnId = err.turnId;
+        lastSeq = Math.max(0, err.seq - 1);
+      } else {
+        // A payload we cannot parse is not a transport blip: resuming the
+        // tail would fetch the same bytes and fail the same way.
+        if (err instanceof AgentProtocolError) throw err;
+        const network = !(err instanceof BrowserViewError) || err.status === 0;
+        if (!(network && started && turnId)) throw err;
+      }
+    }
+    if (!turnId) return;
+    yield* this.stream({ after: lastSeq, turn: turnId, signal });
+  }
+}
+
+/** Build the query string for `/agent/events`. */
+function eventsQuery(options: AgentEventsOptions, follow: boolean): string {
+  const params = new URLSearchParams();
+  params.set("after", String(options.after ?? 0));
+  if (options.turn) params.set("turn", options.turn);
+  if (follow) params.set("follow", "1");
+  return `/events?${params}`;
+}
+
+/** Consume a turn stream into an `AgentTurnResult`. */
+async function collectTurn(events: AsyncIterable<AgentEvent>): Promise<AgentTurnResult> {
+  const all: AgentEvent[] = [];
+  let text = "";
+  let reasoning = "";
+  let question: AgentTurnResult["question"];
+  let end: AgentTurnEndEvent | undefined;
+  let lastError: Extract<AgentEvent, { type: "error" }> | undefined;
+  for await (const event of events) {
+    all.push(event);
+    switch (event.type) {
+      case "text.delta":
+        text += event.text;
+        break;
+      case "reasoning.delta":
+        reasoning += event.text;
+        break;
+      case "ask_user":
+        question = { question: event.question, options: event.options ?? null };
+        break;
+      case "error":
+        lastError = event;
+        break;
+      case "turn.end":
+        end = event;
+        break;
+      default:
+        break;
+    }
+  }
+  if (!end) {
+    throw new BrowserViewError(
+      lastError
+        ? `browserview: agent turn failed: ${lastError.message} (${lastError.code})`
+        : "browserview: agent stream ended without a turn.end event",
+      0,
+    );
+  }
+  if (end.stop_reason === "error") {
+    throw new BrowserViewError(
+      `browserview: agent turn ended with an error: ${end.error ?? lastError?.message ?? "unknown"}`,
+      0,
+    );
+  }
+  return {
+    turn_id: end.turn_id,
+    stop_reason: end.stop_reason,
+    success: end.success ?? null,
+    answer: end.answer ?? (text || null),
+    ...(question !== undefined ? { question } : {}),
+    steps: end.steps,
+    cost_usd: end.cost_usd,
+    duration_ms: end.duration_ms,
+    usage: end.usage,
+    model: end.model,
+    provider: end.provider,
+    reasoning,
+    events: all,
+  };
 }

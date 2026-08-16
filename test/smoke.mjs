@@ -430,6 +430,238 @@ await assert.rejects(
 );
 
 // ---------------------------------------------------------------------------
+// hosted agent: create({agent}), send/run over SSE, status/events/interrupt/
+// reset, models, error mapping, 202 fallback, reconnect-free semantics
+// ---------------------------------------------------------------------------
+const bva = new BrowserView({ apiKey: "bv_live_abc123", baseUrl: "https://fake.test", maxRetries: 1 });
+
+// create: agent boolean and object forms map to snake_case
+calls = [];
+handler = () => json(SESSION, 201);
+await bva.sessions.create({ agent: true });
+assert.deepEqual(JSON.parse(calls[0].init.body), { agent: true });
+calls = [];
+await bva.sessions.create({
+  agent: { model: "claude-sonnet-5", effort: "low", maxSteps: 12, allowedDomains: ["example.com"] },
+});
+assert.deepEqual(JSON.parse(calls[0].init.body), {
+  agent: { model: "claude-sonnet-5", effort: "low", max_steps: 12, allowed_domains: ["example.com"] },
+});
+
+// mintToken accepts the agent scope
+calls = [];
+handler = () => json({ token: "agt", scope: "agent", ttl_seconds: 86400 });
+const agentTok = await bva.sessions.mintToken(SESSION.id, { scope: "agent", ttlSeconds: 86400 });
+assert.equal(agentTok.scope, "agent");
+assert.deepEqual(JSON.parse(calls[0].init.body), { scope: "agent", ttl_seconds: 86400 });
+
+// An SSE Response whose body arrives in the given chunks (strings).
+const sse = (chunks, status = 200) => {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
+      controller.close();
+    },
+  });
+  return new Response(stream, {
+    status,
+    headers: { "content-type": "text/event-stream; charset=utf-8" },
+  });
+};
+const frame = (event) => `event: ${event.type}\nid: ${event.seq}\ndata: ${JSON.stringify(event)}\n\n`;
+
+const T = "t_1";
+const turnEvents = [
+  { seq: 1, ts: 1, type: "status", state: "idle" },
+  { seq: 2, ts: 2, type: "turn.start", turn_id: T, message_id: "m1", model: "claude-sonnet-5", effort: "medium" },
+  { seq: 3, ts: 3, type: "reasoning.delta", turn_id: T, text: "Looking at " },
+  { seq: 4, ts: 4, type: "reasoning.delta", turn_id: T, text: "the page." },
+  { seq: 5, ts: 5, type: "reasoning.end", turn_id: T },
+  { seq: 6, ts: 6, type: "step.start", turn_id: T, step_id: "s1", index: 0, action: { kind: "click", id: 3 }, description: "Click 'new'" },
+  { seq: 7, ts: 7, type: "step.end", turn_id: T, step_id: "s1", ok: true, duration_ms: 120, url: "https://x/new" },
+  { seq: 8, ts: 8, type: "usage", turn_id: T, model: "claude-sonnet-5", provider: "anthropic", input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.001, turn_cost_usd: 0.001, conversation_cost_usd: 0.001 },
+  { seq: 9, ts: 9, type: "text.delta", turn_id: T, text: "Done: " },
+  { seq: 10, ts: 10, type: "text.delta", turn_id: T, text: "top story is X" },
+  { seq: 11, ts: 11, type: "turn.end", turn_id: T, stop_reason: "end_turn", success: true, answer: "Top story is X", steps: 1, cost_usd: 0.001, duration_ms: 900, usage: { input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0 }, llm_calls: 2, model: "claude-sonnet-5", provider: "anthropic", started_at_ms: 1, ended_at_ms: 901 },
+  { seq: 12, ts: 12, type: "status", state: "idle" }, // must NOT be yielded: stream ends at turn.end
+];
+// Split the wire bytes across awkward chunk boundaries, add a heartbeat,
+// a CRLF-terminated frame and a multi-line data payload.
+let wire = frame(turnEvents[0]) + ": ping\n\n" + frame(turnEvents[1]);
+wire += "event: reasoning.delta\r\nid: 3\r\ndata: " + JSON.stringify(turnEvents[2]) + "\r\n\r\n";
+for (const e of turnEvents.slice(3, 9)) wire += frame(e);
+// multi-line data: one JSON payload split over two `data:` lines. The parser
+// rejoins them with "\n", so the split MUST land where a newline is valid JSON
+// whitespace — here, just after the top-level comma that follows "seq". (A
+// split mid-token injects a newline into the token and is unparseable; that
+// case is covered separately below.)
+const e9 = JSON.stringify(turnEvents[9]);
+const e9Cut = e9.indexOf(",") + 1;
+wire += `data: ${e9.slice(0, e9Cut)}\ndata:${e9.slice(e9Cut)}\n\n`;
+wire += frame(turnEvents[10]) + frame(turnEvents[11]);
+const chunks = [];
+for (let i = 0; i < wire.length; i += 37) chunks.push(wire.slice(i, i + 37));
+
+calls = [];
+handler = () => sse(chunks);
+const received = [];
+for await (const event of bva.sessions.agent(SESSION.id).send("open the top story", { effort: "low", maxSteps: 5, budgetCredits: 40 })) {
+  received.push(event);
+}
+assert.equal(calls[0].url, "https://fake.test/sessions/3f9c62d81b4a/agent/messages");
+assert.equal(calls[0].init.method, "POST");
+assert.equal(calls[0].init.headers.Accept, "text/event-stream");
+assert.equal(calls[0].init.headers.Authorization, "Bearer bv_live_abc123");
+assert.deepEqual(JSON.parse(calls[0].init.body), {
+  content: "open the top story",
+  effort: "low",
+  max_steps: 5,
+  budget_credits: 40,
+});
+assert.equal(received.length, 11, "all events up to and including turn.end");
+assert.deepEqual(received.map((e) => e.seq), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
+assert.equal(received[2].text, "Looking at ");
+assert.deepEqual(received[9], turnEvents[9]); // the multi-line data payload
+assert.equal(received[10].type, "turn.end");
+
+// run(): collects the turn
+handler = () => sse(chunks);
+const result = await bva.sessions.agent(SESSION.id).run("open the top story");
+assert.equal(result.turn_id, T);
+assert.equal(result.stop_reason, "end_turn");
+assert.equal(result.success, true);
+assert.equal(result.answer, "Top story is X");
+assert.equal(result.reasoning, "Looking at the page.");
+assert.equal(result.steps, 1);
+assert.equal(result.events.length, 11);
+assert.equal(result.usage.input_tokens, 10);
+
+// needs_input: run() resolves with the question
+const askEvents = [
+  turnEvents[1],
+  { seq: 3, ts: 3, type: "ask_user", turn_id: T, question: "Which account?", options: ["work", "home"] },
+  { ...turnEvents[10], stop_reason: "needs_input", success: null, answer: null },
+];
+handler = () => sse(askEvents.map(frame));
+const asked = await bva.sessions.agent(SESSION.id).run("log in");
+assert.equal(asked.stop_reason, "needs_input");
+assert.deepEqual(asked.question, { question: "Which account?", options: ["work", "home"] });
+
+// reply(): POSTs to /agent/reply
+calls = [];
+handler = () => sse([frame(turnEvents[1]), frame(turnEvents[10])]);
+const replied = await bva.sessions.agent(SESSION.id).replyAndWait("work");
+assert.equal(calls[0].url, "https://fake.test/sessions/3f9c62d81b4a/agent/reply");
+assert.deepEqual(JSON.parse(calls[0].init.body), { content: "work" });
+assert.equal(replied.stop_reason, "end_turn");
+
+// stop_reason error → run() throws
+handler = () => sse([frame(turnEvents[1]), frame({ ...turnEvents[10], stop_reason: "error", error: "provider down" })]);
+await assert.rejects(
+  bva.sessions.agent(SESSION.id).run("x"),
+  (err) => err instanceof BrowserViewError && /provider down/.test(err.message),
+);
+
+// stream ends without turn.end (only an error event) → run() throws with the error message
+handler = () => sse([frame(turnEvents[1]), frame({ seq: 3, ts: 3, type: "error", turn_id: T, code: "refusal", message: "declined", retryable: false })]);
+await assert.rejects(
+  bva.sessions.agent(SESSION.id).run("x"),
+  (err) => err instanceof BrowserViewError && /declined/.test(err.message) && err.status === 0,
+);
+
+// HTTP error before the stream: 402 with deny_reason detail maps to BrowserViewError
+handler = () => json({ detail: "insufficient credits", deny_reason: "credits_exhausted" }, 402);
+await assert.rejects(
+  bva.sessions.agent(SESSION.id).run("x"),
+  (err) => err instanceof BrowserViewError && err.status === 402 && err.message === "insufficient credits",
+);
+
+// 202 accepted (no stream) → tails /agent/events?after=seq-1&turn=...&follow=1
+calls = [];
+handler = (url) =>
+  url.includes("/agent/events")
+    ? sse([frame(turnEvents[1]), frame(turnEvents[10])])
+    : json({ turn_id: T, seq: 2, steering: false }, 202);
+const tailed = await bva.sessions.agent(SESSION.id).run("x");
+assert.equal(tailed.stop_reason, "end_turn");
+assert.equal(calls.length, 2);
+assert.equal(calls[1].url, "https://fake.test/sessions/3f9c62d81b4a/agent/events?after=1&turn=t_1&follow=1");
+assert.equal(calls[1].init.method, "GET");
+
+// status / events / interrupt / reset / models
+calls = [];
+handler = () => json({ status: "idle", model: "claude-sonnet-5", turn_count: 2, last_seq: 42 });
+const st = await bva.sessions.agent(SESSION.id).status();
+assert.equal(calls[0].url, "https://fake.test/sessions/3f9c62d81b4a/agent");
+assert.equal(st.status, "idle");
+assert.equal(st.last_seq, 42);
+
+calls = [];
+handler = () => json({ events: [turnEvents[1]], last_seq: 2 });
+const evs = await bva.sessions.agent(SESSION.id).events({ after: 1 });
+assert.equal(calls[0].url, "https://fake.test/sessions/3f9c62d81b4a/agent/events?after=1");
+assert.equal(evs.length, 1);
+
+calls = [];
+handler = () => json({ ok: true, state: "idle" });
+const intr = await bva.sessions.agent(SESSION.id).interrupt();
+assert.equal(calls[0].url, "https://fake.test/sessions/3f9c62d81b4a/agent/interrupt");
+assert.equal(calls[0].init.method, "POST");
+assert.equal(intr.ok, true);
+
+calls = [];
+handler = () => new Response(null, { status: 204 });
+await bva.sessions.agent(SESSION.id).reset();
+assert.equal(calls[0].init.method, "DELETE");
+assert.equal(calls[0].url, "https://fake.test/sessions/3f9c62d81b4a/agent");
+
+calls = [];
+handler = () => json({ default: "claude-sonnet-5", models: [{ id: "claude-sonnet-5", provider: "anthropic", display: "Claude Sonnet 5", pricing: { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 }, capabilities: { vision: true }, available: true }] });
+const models = await bva.agentModels();
+assert.equal(calls[0].url, "https://fake.test/agent/models");
+assert.equal(models.default, "claude-sonnet-5");
+assert.equal(models.models[0].provider, "anthropic");
+
+// stream(): live tail with turn filter ends at turn.end
+calls = [];
+handler = () => sse([frame(turnEvents[1]), frame(turnEvents[10]), frame(turnEvents[11])]);
+const tail = [];
+for await (const e of bva.sessions.agent(SESSION.id).stream({ after: 1, turn: T })) tail.push(e);
+assert.deepEqual(tail.map((e) => e.type), ["turn.start", "turn.end"]);
+assert.equal(calls[0].url, "https://fake.test/sessions/3f9c62d81b4a/agent/events?after=1&turn=t_1&follow=1");
+
+// non-SSE 200 for a stream call is an error, not a hang
+handler = () => json({ nope: true });
+await assert.rejects(
+  bva.sessions.agent(SESSION.id).run("x"),
+  (err) => err instanceof BrowserViewError && /text\/event-stream/.test(err.message),
+);
+
+// An unparseable payload is fatal, not a transport blip: it must surface on
+// the first attempt rather than being retried (reconnecting refetches the same
+// bytes). Regression test — this used to reconnect forever.
+calls = [];
+handler = () => sse([frame(turnEvents[1]), `data: {"seq":3,"ty\ndata:pe":"broken"}\n\n`]);
+await assert.rejects(
+  bva.sessions.agent(SESSION.id).run("x"),
+  (err) => err instanceof BrowserViewError && /malformed event stream payload/.test(err.message),
+);
+assert.equal(calls.length, 1, "a malformed frame must not be retried");
+
+// A stream that dies at the same seq every time makes no progress, so the
+// retry budget must run out. Regression test for the reset-on-every-event
+// bug, which made the budget unreachable and looped forever.
+calls = [];
+const bvr = new BrowserView({ apiKey: "bv_live_abc123", baseUrl: "https://fake.test", maxRetries: 2 });
+handler = () => sse([frame(turnEvents[1])]); // turn.start, then EOF — never turn.end
+await assert.rejects(
+  bvr.sessions.agent(SESSION.id).run("x"),
+  (err) => err instanceof BrowserViewError,
+);
+assert.ok(calls.length <= 5, `bounded reconnects, got ${calls.length}`);
+
+// ---------------------------------------------------------------------------
 // missing API key throws early
 // ---------------------------------------------------------------------------
 delete process.env.BROWSERVIEW_API_KEY;
