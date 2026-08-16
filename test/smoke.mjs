@@ -243,6 +243,10 @@ const READY_REPLAY = {
     start_time_ms: 1000,
     duration_ms: 1000,
     size_bytes: 42,
+    segments: [
+      { start_ms: 1000, offset_ms: 0, duration_ms: 400 },
+      { start_ms: 1600, offset_ms: 400, duration_ms: 600 },
+    ],
   },
   page_count: 0,
   pages: [],
@@ -270,6 +274,8 @@ assert.equal(
 );
 // Absolute presigned URLs are left alone.
 assert.equal(replay.events.console.url, "https://bucket.s3.test/console.jsonl.gz?sig=1");
+// Video segments pass through untouched.
+assert.deepEqual(replay.video.segments, READY_REPLAY.video.segments);
 
 let replayPolls = 0;
 handler = () => {
@@ -290,6 +296,137 @@ handler = () => json({ detail: "nope" }, 403);
 await assert.rejects(
   () => recorder.sessions.waitForReplay("x", { intervalMs: 1, timeoutMs: 50 }),
   (err) => err instanceof BrowserViewError && err.status === 403,
+);
+
+// A live session that was never recorded fast-fails instead of polling out
+// the full timeout.
+replayPolls = 0;
+handler = () => {
+  replayPolls++;
+  return json({ detail: "session is not being recorded" }, 404);
+};
+await assert.rejects(
+  () => recorder.sessions.waitForReplay("x", { intervalMs: 1, timeoutMs: 5000 }),
+  (err) =>
+    err instanceof BrowserViewError &&
+    err.status === 404 &&
+    /record: true/.test(err.message),
+);
+assert.equal(replayPolls, 1); // failed on the first poll
+
+// ...but a finalizing 404 ("replay not found") still polls.
+replayPolls = 0;
+handler = () => {
+  replayPolls++;
+  if (replayPolls === 1) return json({ detail: "replay not found — if the session just ended it may still be finalizing; retry in a few seconds" }, 404);
+  return json(READY_REPLAY);
+};
+const finalized = await recorder.sessions.waitForReplay("3f9c62d81b4a", {
+  intervalMs: 1,
+  timeoutMs: 5000,
+});
+assert.equal(finalized.status, "ready");
+assert.equal(replayPolls, 2);
+
+
+// ---------------------------------------------------------------------------
+// P2 knobs: create body mapping (camelCase -> snake_case)
+// ---------------------------------------------------------------------------
+calls = [];
+handler = () => json(SESSION, 201);
+const bv2 = new BrowserView({ apiKey: "bv_live_abc123", baseUrl: "https://fake.test" });
+await bv2.sessions.create({
+  startUrl: "about:blank",
+  stealth: true,
+  downloads: true,
+  userAgent: "UA/1.0",
+  locale: "en-GB",
+  timezone: "America/New_York",
+  geolocation: { lat: 40.7, lon: -74.0 },
+  proxy: { server: "http://p:8080", username: "u", password: "s" },
+  contextId: "login-1",
+  solveCaptchas: true,
+  metadata: { job: "x" },
+  maxLifetimeSeconds: 600,
+});
+assert.deepEqual(JSON.parse(calls[0].init.body), {
+  start_url: "about:blank",
+  stealth: true,
+  downloads: true,
+  user_agent: "UA/1.0",
+  locale: "en-GB",
+  timezone: "America/New_York",
+  geolocation: { lat: 40.7, lon: -74.0 },
+  proxy: { server: "http://p:8080", username: "u", password: "s" },
+  context_id: "login-1",
+  solve_captchas: true,
+  metadata: { job: "x" },
+  max_lifetime_seconds: 600,
+});
+
+// config/metadata pass-through on get
+handler = () => json({ ...SESSION, config: { stealth: true }, metadata: { job: "x" } });
+const cfgSession = await bv2.sessions.get(SESSION.id);
+assert.deepEqual(cfgSession.config, { stealth: true });
+assert.deepEqual(cfgSession.metadata, { job: "x" });
+
+// list with a metadata filter
+calls = [];
+handler = () => json([]);
+await bv2.sessions.list({ metadata: { job: "x" } });
+assert.equal(calls[0].url, "https://fake.test/sessions?metadata.job=x");
+
+// ---------------------------------------------------------------------------
+// screenshot: raw bytes with query params
+// ---------------------------------------------------------------------------
+calls = [];
+handler = () =>
+  new Response(new Uint8Array([1, 2, 3]), { status: 200, headers: { "content-type": "image/webp" } });
+const shot = await bv2.sessions.screenshot(SESSION.id, { format: "webp", quality: 70 });
+assert.equal(calls[0].url, "https://fake.test/sessions/3f9c62d81b4a/screenshot?format=webp&quality=70");
+assert.deepEqual([...shot], [1, 2, 3]);
+
+// ---------------------------------------------------------------------------
+// downloads: list, fetch bytes, multipart upload
+// ---------------------------------------------------------------------------
+calls = [];
+handler = () => json({ session_id: SESSION.id, files: [{ name: "a.pdf", size_bytes: 3, modified_ms: 1 }] });
+const files = await bv2.sessions.listDownloads(SESSION.id);
+assert.equal(files.length, 1);
+assert.equal(files[0].name, "a.pdf");
+
+handler = () => new Response(new Uint8Array([9, 9]), { status: 200 });
+const fileBytes = await bv2.sessions.downloadFile(SESSION.id, "a.pdf");
+assert.deepEqual([...fileBytes], [9, 9]);
+
+calls = [];
+handler = () => json({ name: "in.csv", path: "/downloads/in.csv", size_bytes: 9 }, 201);
+const uploaded = await bv2.sessions.uploadFile(SESSION.id, new Uint8Array([99]), "in.csv");
+assert.equal(uploaded.path, "/downloads/in.csv");
+assert.ok(calls[0].init.body instanceof FormData);
+assert.equal(calls[0].init.headers["Content-Type"], undefined); // boundary set by fetch
+
+// ---------------------------------------------------------------------------
+// captcha: token round-trip and 501-disabled error
+// ---------------------------------------------------------------------------
+calls = [];
+handler = () => json({ token: "solved", type: "turnstile" });
+const capToken = await bv2.sessions.solveCaptcha(SESSION.id, {
+  type: "turnstile",
+  sitekey: "0xKEY",
+  url: "https://target.example",
+});
+assert.equal(capToken, "solved");
+assert.deepEqual(JSON.parse(calls[0].init.body), {
+  type: "turnstile",
+  sitekey: "0xKEY",
+  url: "https://target.example",
+});
+
+handler = () => json({ detail: "captcha solving is not enabled" }, 501);
+await assert.rejects(
+  bv2.sessions.solveCaptcha(SESSION.id, { type: "turnstile", sitekey: "k", url: "https://x" }),
+  (err) => err instanceof BrowserViewError && err.status === 501,
 );
 
 // ---------------------------------------------------------------------------

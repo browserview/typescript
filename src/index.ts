@@ -15,7 +15,7 @@
  */
 
 const DEFAULT_BASE_URL = "https://sessions.browserview.io";
-const DEFAULT_TIMEOUT_MS = 60_000;
+const DEFAULT_TIMEOUT_MS = 90_000;
 const DEFAULT_MAX_RETRIES = 3;
 /** Cap for a single Retry-After-directed wait, in milliseconds. */
 const MAX_RETRY_WAIT_MS = 30_000;
@@ -68,7 +68,55 @@ export interface Session {
   cdp_token?: string;
   /** Lifetime of the embedded tokens, in seconds. */
   token_ttl_seconds?: number;
+  /**
+   * The applied per-session configuration (proxy/user_agent/locale/timezone/
+   * geolocation/stealth/downloads/context_id/...), echoed back by the server
+   * with proxy credentials redacted. Absent when none were set.
+   */
+  config?: Record<string, unknown>;
+  /** Free-form searchable labels attached at create time. */
+  metadata?: Record<string, string>;
 }
+
+/** Egress proxy for a session. */
+export interface ProxyConfig {
+  /** `scheme://host:port` — http, https, socks5, or socks4. */
+  server: string;
+  /** Proxy credentials, answered over CDP; never reach the browser's command line. */
+  username?: string;
+  password?: string;
+  /** Comma-separated bypass list, e.g. `"*.internal,localhost"`. */
+  bypass?: string;
+}
+
+/** Geolocation override for a session. */
+export interface Geolocation {
+  /** Latitude, -90..90. */
+  lat: number;
+  /** Longitude, -180..180. */
+  lon: number;
+  /** Accuracy in meters. */
+  accuracy?: number;
+}
+
+/** One file in a downloads-enabled session's `/downloads` directory. */
+export interface DownloadFileInfo {
+  name: string;
+  size_bytes: number;
+  /** Last-modified time, epoch milliseconds. */
+  modified_ms: number;
+}
+
+/** Result of `sessions.uploadFile()`. */
+export interface UploadResult {
+  name: string;
+  /** The file's path inside the session container (for `DOM.setFileInputFiles`). */
+  path: string;
+  size_bytes: number;
+}
+
+/** Captcha challenge types accepted by `sessions.solveCaptcha()`. */
+export type CaptchaType = "recaptcha_v2" | "recaptcha_v3" | "hcaptcha" | "turnstile";
 
 /** A freshly minted session token. */
 export interface SessionToken {
@@ -84,6 +132,20 @@ export interface ReplayPage {
   /** Absolute epoch milliseconds. */
   start_time_ms: number;
   end_time_ms: number;
+}
+
+/**
+ * One raw recording segment inside a replay's merged video. A session
+ * normally produces a single segment; an agent restart mid-session produces
+ * several, concatenated in order.
+ */
+export interface ReplaySegment {
+  /** When the segment started recording, absolute epoch milliseconds. */
+  start_ms: number;
+  /** Where the segment begins within the merged video, in milliseconds. */
+  offset_ms: number;
+  /** Segment length; covers `[offset_ms, offset_ms + duration_ms)` in the merged video. */
+  duration_ms: number;
 }
 
 /** One event stream (actions/console/network/errors) in a replay. */
@@ -121,6 +183,8 @@ export interface Replay {
     start_time_ms: number;
     duration_ms: number;
     size_bytes: number;
+    /** Raw recording segments mapped into the merged video. */
+    segments: ReplaySegment[];
   } | null;
   page_count?: number;
   pages?: ReplayPage[];
@@ -160,6 +224,63 @@ export interface CreateSessionOptions {
    * Server default false.
    */
   record?: boolean;
+  /** Auto-destroy the session after this many seconds (clamped to the plan/global caps). */
+  maxLifetimeSeconds?: number;
+  /** Egress through a proxy. */
+  proxy?: ProxyConfig;
+  /** Override the browser's User-Agent string. */
+  userAgent?: string;
+  /** e.g. `"en-US"` — sets `navigator.language` and `Accept-Language`. */
+  locale?: string;
+  /** IANA timezone name, e.g. `"America/New_York"`. */
+  timezone?: string;
+  /** Geolocation override. */
+  geolocation?: Geolocation;
+  /** Standard-tier anti-automation-detection tweaks. */
+  stealth?: boolean;
+  /**
+   * Mount a writable, persisted `/downloads` directory and enable
+   * `listDownloads()` / `downloadFile()` / `uploadFile()` for this session.
+   */
+  downloads?: boolean;
+  /**
+   * Owner-scoped persistent context — cookies from a previous session with
+   * the same id are restored before you start driving, and archived back on
+   * end, so a login carries across runs.
+   */
+  contextId?: string;
+  /**
+   * Record intent for captcha solving (the `solveCaptcha()` endpoint is
+   * separately gated on a server-configured provider).
+   */
+  solveCaptchas?: boolean;
+  /** `{key: value}` string labels, searchable via `sessions.list({ metadata })`. */
+  metadata?: Record<string, string>;
+}
+
+/** Options for `sessions.list()`. */
+export interface ListSessionsOptions {
+  /** Only return sessions whose metadata labels contain every given pair. */
+  metadata?: Record<string, string>;
+}
+
+/** Options for `sessions.screenshot()`. */
+export interface ScreenshotOptions {
+  /** Image format. Default `"png"`. */
+  format?: "png" | "jpeg" | "webp";
+  /** 1-100, for lossy formats. Default 80. */
+  quality?: number;
+}
+
+/** Options for `sessions.solveCaptcha()`. */
+export interface SolveCaptchaOptions {
+  type: CaptchaType;
+  /** The site key from the challenge on the page. */
+  sitekey: string;
+  /** The page URL hosting the challenge. */
+  url: string;
+  /** reCAPTCHA v3 action, when applicable. */
+  action?: string;
 }
 
 /** Options for `sessions.mintToken()`. */
@@ -188,7 +309,8 @@ export interface BrowserViewOptions {
   maxRetries?: number;
   /**
    * Per-attempt request timeout in milliseconds (enforced via AbortController).
-   * Default 60000, sized to tolerate create-with-wait.
+   * Default 90000, sized to tolerate create-with-wait (which can block up to
+   * ~60s server-side).
    */
   timeoutMs?: number;
 }
@@ -294,6 +416,39 @@ export class BrowserView {
     }
   }
 
+  /**
+   * @internal Like `_request` but returns the raw response bytes (for
+   * screenshots and file downloads). GET-only, so network errors retry.
+   */
+  async _requestBytes(path: string): Promise<Uint8Array> {
+    for (let attempt = 0; ; attempt++) {
+      let response: Response;
+      try {
+        response = await this.#fetchOnce("GET", path);
+      } catch (err) {
+        if (attempt < this.#maxRetries) {
+          await sleep(this.#backoffMs(attempt));
+          continue;
+        }
+        throw err;
+      }
+      if (!response.ok) {
+        const error = await this.#toError(response, "GET", path);
+        const retryable = response.status === 429 || response.status === 503;
+        if (retryable && attempt < this.#maxRetries) {
+          const waitMs =
+            error.retryAfter !== undefined
+              ? Math.min(Math.max(error.retryAfter, 0) * 1000, MAX_RETRY_WAIT_MS)
+              : this.#backoffMs(attempt);
+          await sleep(waitMs);
+          continue;
+        }
+        throw error;
+      }
+      return new Uint8Array(await response.arrayBuffer());
+    }
+  }
+
   /** Exponential backoff: 1s, 2s, 4s, ... capped at MAX_RETRY_WAIT_MS. */
   #backoffMs(attempt: number): number {
     return Math.min(1000 * 2 ** attempt, MAX_RETRY_WAIT_MS);
@@ -304,7 +459,9 @@ export class BrowserView {
       Authorization: `Bearer ${this.#apiKey}`,
       Accept: "application/json",
     };
-    if (body !== undefined) headers["Content-Type"] = "application/json";
+    // FormData bodies set their own multipart Content-Type (with boundary).
+    const isForm = typeof FormData !== "undefined" && body instanceof FormData;
+    if (body !== undefined && !isForm) headers["Content-Type"] = "application/json";
 
     const controller = new AbortController();
     const timer =
@@ -315,7 +472,8 @@ export class BrowserView {
       return await fetch(this.#baseUrl + path, {
         method,
         headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body:
+          body === undefined ? undefined : isForm ? (body as FormData) : JSON.stringify(body),
         signal: controller.signal,
       });
     } catch (err) {
@@ -348,6 +506,11 @@ export class BrowserView {
     return new BrowserViewError(detail, response.status, retryAfter);
   }
 
+  /** @internal Configured retry count (used by stream reconnects). */
+  get _maxRetries(): number {
+    return this.#maxRetries;
+  }
+
   /** @internal Resolve an API-relative path to an absolute URL. */
   _resolveUrl(pathOrUrl: string): string {
     return new URL(pathOrUrl, this.#baseUrl + "/").toString();
@@ -375,14 +538,119 @@ export class Sessions {
     if (options.height !== undefined) body.height = options.height;
     if (options.wait !== undefined) body.wait = options.wait;
     if (options.record !== undefined) body.record = options.record;
+    if (options.maxLifetimeSeconds !== undefined)
+      body.max_lifetime_seconds = options.maxLifetimeSeconds;
+    if (options.proxy !== undefined) body.proxy = options.proxy;
+    if (options.userAgent !== undefined) body.user_agent = options.userAgent;
+    if (options.locale !== undefined) body.locale = options.locale;
+    if (options.timezone !== undefined) body.timezone = options.timezone;
+    if (options.geolocation !== undefined) body.geolocation = options.geolocation;
+    if (options.stealth !== undefined) body.stealth = options.stealth;
+    if (options.downloads !== undefined) body.downloads = options.downloads;
+    if (options.contextId !== undefined) body.context_id = options.contextId;
+    if (options.solveCaptchas !== undefined) body.solve_captchas = options.solveCaptchas;
+    if (options.metadata !== undefined) body.metadata = options.metadata;
     const session = await this.#client._request<Session>("POST", "/sessions", body);
     return this.#withAbsoluteUrls(session);
   }
 
   /** List all sessions. URL and token fields are omitted; use `get()` for fresh ones. */
-  async list(): Promise<Session[]> {
-    const sessions = await this.#client._request<Session[]>("GET", "/sessions");
+  async list(options: ListSessionsOptions = {}): Promise<Session[]> {
+    let path = "/sessions";
+    if (options.metadata && Object.keys(options.metadata).length > 0) {
+      const params = new URLSearchParams();
+      for (const [key, value] of Object.entries(options.metadata)) {
+        params.set(`metadata.${key}`, value);
+      }
+      path += `?${params}`;
+    }
+    const sessions = await this.#client._request<Session[]>("GET", path);
     return sessions.map((session) => this.#withAbsoluteUrls(session));
+  }
+
+  /**
+   * Capture a current-viewport image of a live session. Returns the raw
+   * image bytes.
+   */
+  async screenshot(id: string, options: ScreenshotOptions = {}): Promise<Uint8Array> {
+    const params = new URLSearchParams();
+    if (options.format !== undefined) params.set("format", options.format);
+    if (options.quality !== undefined) params.set("quality", String(options.quality));
+    const query = params.size > 0 ? `?${params}` : "";
+    return this.#client._requestBytes(
+      `/sessions/${encodeURIComponent(id)}/screenshot${query}`,
+    );
+  }
+
+  /**
+   * List a downloads-enabled session's files (works during and after the
+   * session).
+   */
+  async listDownloads(id: string): Promise<DownloadFileInfo[]> {
+    const data = await this.#client._request<{ files?: DownloadFileInfo[] }>(
+      "GET",
+      `/sessions/${encodeURIComponent(id)}/downloads`,
+    );
+    return data.files ?? [];
+  }
+
+  /**
+   * Fetch one downloaded file's contents (follows the presigned-S3 redirect
+   * the server issues after the session ends).
+   */
+  async downloadFile(id: string, name: string): Promise<Uint8Array> {
+    return this.#client._requestBytes(
+      `/sessions/${encodeURIComponent(id)}/downloads/${encodeURIComponent(name)}`,
+    );
+  }
+
+  /**
+   * Place a file into a live session's `/downloads` mount (for
+   * `input[type=file]` flows — attach it via CDP `DOM.setFileInputFiles`
+   * with the returned container `path`).
+   *
+   * The session must have been created with `downloads: true`.
+   */
+  async uploadFile(
+    id: string,
+    content: Uint8Array | ArrayBuffer | Blob,
+    filename: string,
+  ): Promise<UploadResult> {
+    const blob = content instanceof Blob ? content : new Blob([content as BlobPart]);
+    const form = new FormData();
+    form.set("file", blob, filename);
+    return this.#client._request<UploadResult>(
+      "POST",
+      `/sessions/${encodeURIComponent(id)}/files`,
+      form,
+    );
+  }
+
+  /**
+   * Relay a captcha challenge to the server-configured solver and return the
+   * solution token for your agent to inject.
+   *
+   * Throws a 501 `BrowserViewError` when solving is not enabled on the host.
+   */
+  async solveCaptcha(id: string, options: SolveCaptchaOptions): Promise<string> {
+    const body: Record<string, unknown> = {
+      type: options.type,
+      sitekey: options.sitekey,
+      url: options.url,
+    };
+    if (options.action !== undefined) body.action = options.action;
+    const data = await this.#client._request<{ token?: string }>(
+      "POST",
+      `/sessions/${encodeURIComponent(id)}/captcha/solve`,
+      body,
+    );
+    if (typeof data.token !== "string" || !data.token) {
+      throw new BrowserViewError(
+        "browserview: unexpected captcha response from the server (missing 'token' field)",
+        0,
+      );
+    }
+    return data.token;
   }
 
   /**
@@ -438,7 +706,9 @@ export class Sessions {
    *
    * Polls through the live (`status: "recording"`) and finalizing (404)
    * states; throws `BrowserViewError` with status 0 on timeout, and
-   * propagates any non-404 API error immediately.
+   * propagates any non-404 API error immediately. A 404 reporting that the
+   * live session is not being recorded (one created without `record: true`)
+   * fails immediately instead of polling.
    */
   async waitForReplay(id: string, options: WaitForReplayOptions = {}): Promise<Replay> {
     const timeoutMs = options.timeoutMs ?? 120_000;
@@ -450,6 +720,12 @@ export class Sessions {
         if (replay.status === "ready") return replay;
       } catch (err) {
         if (!(err instanceof BrowserViewError) || err.status !== 404) throw err;
+        if (err.message.includes("not being recorded")) {
+          throw new BrowserViewError(
+            `browserview: session ${id} was not created with record: true, so it has no replay`,
+            err.status,
+          );
+        }
       }
       if (Date.now() + intervalMs > deadline) {
         throw new BrowserViewError(
